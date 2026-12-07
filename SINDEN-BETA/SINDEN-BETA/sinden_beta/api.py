@@ -69,8 +69,6 @@ class MessageRequest(BaseModel):
 class ContextPrepareRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=1000)
-    context_limit: int = Field(default=8192, ge=1, le=200000)
-    reserved_tokens: int = Field(default=1024, ge=0, le=100000)
     memory_limit: int = Field(default=10, ge=1, le=100)
     history_limit: int = Field(default=100, ge=1, le=500)
 
@@ -225,8 +223,6 @@ def prepare_context(
             session_id=request.session_id,
             query=request.query,
             system_prompt="You are SINDEN-BETA, an AI assistant.",
-            context_limit=request.context_limit,
-            reserved_tokens=request.reserved_tokens,
             memory_limit=request.memory_limit,
             history_limit=request.history_limit,
         )

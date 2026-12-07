@@ -1,11 +1,10 @@
 context:
-  engine: compressor
+  engine: rust
   engines:
     compressor:
       enabled: true
       type: builtin
-      strategy: recent_message_preservation
-      estimation: fallback_character_tokenizer
+      strategy: lossless
     lcm:
       enabled: false
       type: plugin
@@ -16,20 +15,7 @@ context:
       type: compiled
       language: Rust
       bridge: PyO3
-      strategy: native_context_selection
-      estimation: rust_core_heuristic
-  gateway_hygiene:
-    enabled: true
-    threshold: 0.85
-    estimation: rough
-    preserve_recent_messages: true
-    backup_before_compaction: true
-  agent_compression:
-    enabled: true
-    threshold: 0.5
-    estimation: model_tokenizer
-    preserve_tool_calls: true
-    preserve_recent_messages: true
+      strategy: lossless
   fallback:
     enabled: true
     engine: compressor

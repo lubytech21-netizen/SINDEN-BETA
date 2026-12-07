@@ -56,22 +56,32 @@ def load_context_config(
             f"Engine '{engine}' is disabled"
         )
 
-    for section in ("gateway_hygiene", "agent_compression"):
-        settings = context.get(section, {})
-        if not isinstance(settings, dict):
+    fallback = context.get("fallback", {})
+
+    if not isinstance(fallback, dict):
+        raise ContextConfigError("Invalid fallback configuration")
+
+    fallback_enabled = fallback.get("enabled", False)
+
+    if not isinstance(fallback_enabled, bool):
+        raise ContextConfigError("Invalid fallback enabled setting")
+
+    if fallback_enabled:
+        fallback_engine = fallback.get("engine")
+
+        if not isinstance(fallback_engine, str) or not fallback_engine:
+            raise ContextConfigError("Invalid fallback engine")
+
+        fallback_settings = engines.get(fallback_engine)
+
+        if not isinstance(fallback_settings, dict):
             raise ContextConfigError(
-                f"Invalid {section} configuration"
+                f"Fallback engine '{fallback_engine}' is not configured"
             )
 
-        threshold = settings.get("threshold")
-        if threshold is not None:
-            if (
-                isinstance(threshold, bool)
-                or not isinstance(threshold, (int, float))
-                or not 0 < threshold <= 1
-            ):
-                raise ContextConfigError(
-                    f"Invalid threshold in {section}"
-                )
+        if fallback_settings.get("enabled") is not True:
+            raise ContextConfigError(
+                f"Fallback engine '{fallback_engine}' is disabled"
+            )
 
     return context
