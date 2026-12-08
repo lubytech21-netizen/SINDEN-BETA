@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -11,9 +12,12 @@ from .agent.planner import SindenPlanner
 from .agent.context_factory import create_context_engine
 from .agent.memory_context import MemoryContextBuilder
 from . import store, firebase_store
-from .distributed import registry
+from .distributed import registry, scheduler
+from src.sinden.agent.orchestration.journal import ExecutionJournal, default_journal_path
 
 load_dotenv()
+
+journal = ExecutionJournal(default_journal_path())
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "configs" / "sinden_beta_546b.json"
@@ -23,21 +27,32 @@ context_engine = create_context_engine(CONFIG_PATH.parent / "context.yaml")
 memory_context_builder = MemoryContextBuilder(store, context_engine)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    recovery_stop = None
+    recovery_tasks: list[asyncio.Task] = []
     try:
         try:
-            store.connect_mongodb()
+            mongodb_connected = store.connect_mongodb()
+            if mongodb_connected:
+                recovery_stop, recovery_tasks = scheduler.start_recovery_scheduler(
+                    journal=journal, reconcile=reconcile_outcome_unknown)
+                print("[SINDEN-BETA] Recovery + journal reconcile started.")
+            else:
+                print("[SINDEN-BETA] Recovery disabled: MongoDB not connected.")
         except Exception as exc:
-            print(f"[SINDEN-BETA] MongoDB connection unavailable: {exc}")
-
+            print(f"[SINDEN-BETA] MongoDB unavailable: {exc}")
         if not firebase_store.initialize_firebase():
-            print(
-                "[SINDEN-BETA] Firebase unavailable: "
-                f"{firebase_store.firebase_status().get('error')}"
-            )
-
+            print("[SINDEN-BETA] Firebase unavailable.")
         yield
     finally:
-        store.close_mongodb()
+        try:
+            if recovery_stop is not None:
+                recovery_stop.set()
+                if recovery_tasks:
+                    await asyncio.gather(*recovery_tasks, return_exceptions=True)
+                print("[SINDEN-BETA] Recovery stopped.")
+        finally:
+            store.close_mongodb()
+            journal.close()
 
 
 app = FastAPI(
@@ -45,6 +60,36 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+
+def reconcile_outcome_unknown(record) -> str | None:
+    return None
+
+
+def _record_to_dict(record) -> dict:
+    st = record.state
+    return {"trace_id": record.identity.trace_id,
+            "iteration": record.identity.iteration,
+            "call_index": record.identity.call_index,
+            "state": getattr(st, "value", st),
+            "result": record.result,
+            "note": getattr(record, "note", None),
+            "created_at": record.created_at,
+            "updated_at": record.updated_at}
+
+
+@app.get("/v1/journal/pending", dependencies=[Depends(require_api_key)])
+def journal_pending(trace_id: str | None = None):
+    recs = journal.list_non_terminal(trace_id=trace_id)
+    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
+
+
+@app.get("/v1/journal/outcome-unknown", dependencies=[Depends(require_api_key)])
+def journal_outcome_unknown(trace_id: str | None = None):
+    recs = journal.pending_outcome_unknown(trace_id=trace_id)
+    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
+
+
+
 
 class PlanRequest(BaseModel):
     goal: str = Field(min_length=1, max_length=4000)
@@ -62,7 +107,7 @@ class MemorySearchRequest(BaseModel):
 
 class MessageRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
-    role: str = Field(pattern="^(user|assistant|system)$")
+    role: str = Field(pattern="^user$")
     content: str = Field(min_length=1, max_length=12000)
 
 
@@ -114,6 +159,7 @@ def require_firebase_user(
     return {"uid": uid, "claims": claims}
 
 
+
 def require_api_key(x_api_key: str | None = Header(default=None)):
     import secrets
 
@@ -132,6 +178,39 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
         )
 
     return True
+
+
+def _registry_call(operation, *args, **kwargs):
+    """Translate registry storage outages into HTTP 503 responses."""
+    from pymongo.errors import PyMongoError
+
+    try:
+        return operation(*args, **kwargs)
+    except (RuntimeError, PyMongoError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Distributed registry storage is unavailable.",
+        ) from exc
+
+
+def require_node_auth(
+    node_id: str,
+    x_node_token: str | None = Header(default=None),
+):
+    if not x_node_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing node credential.",
+        )
+
+    valid = _registry_call(registry.verify_node_token, node_id, x_node_token)
+    if not valid:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing node credential.",
+        )
+
+    return node_id
 
 
 @app.get("/health")
@@ -395,48 +474,128 @@ class DistributedTaskRequest(BaseModel):
     task_type: str = Field(min_length=1, max_length=64)
     payload: dict = Field(default_factory=dict)
 
+class TaskLeaseRenewRequest(BaseModel):
+    lease_id: str = Field(min_length=1, max_length=128)
+
+
 class DistributedTaskResultRequest(BaseModel):
+    lease_id: str = Field(min_length=1, max_length=128)
     result: dict = Field(default_factory=dict)
+
 
 @app.post("/v1/nodes/register", dependencies=[Depends(require_api_key)])
 def register_node(request: NodeRegisterRequest):
-    return registry.register_node(request.node_id, request.base_url, request.capabilities)
+    return _registry_call(
+        registry.provision_node,
+        request.node_id,
+        request.base_url,
+        request.capabilities,
+    )
 
-@app.post("/v1/nodes/{node_id}/heartbeat", dependencies=[Depends(require_api_key)])
-def node_heartbeat(node_id: str, request: NodeHeartbeatRequest):
-    node = registry.heartbeat(node_id, request.metrics)
+
+@app.post("/v1/nodes/{node_id}/heartbeat")
+def heartbeat_node(
+    node_id: str,
+    request: NodeHeartbeatRequest,
+    authenticated_node: str = Depends(require_node_auth),
+):
+    node = _registry_call(
+        registry.heartbeat,
+        authenticated_node,
+        request.metrics,
+    )
+
     if node is None:
         raise HTTPException(status_code=404, detail="Node is not registered.")
+
     return {"ok": True, "node": node}
+
+
+@app.post("/v1/nodes/{node_id}/claim")
+def claim_distributed_task(
+    node_id: str,
+    authenticated_node: str = Depends(require_node_auth),
+):
+    lease_seconds = registry.DEFAULT_TASK_LEASE_SECONDS
+    task = _registry_call(
+        registry.claim_task,
+        authenticated_node,
+        lease_seconds=lease_seconds,
+    )
+
+    return {
+        "task": task,
+        "lease_seconds": lease_seconds,
+    }
+
 
 @app.get("/v1/nodes", dependencies=[Depends(require_api_key)])
 def nodes_list():
-    return {"nodes": registry.list_nodes()}
+    return {"nodes": _registry_call(registry.list_nodes)}
+
 
 @app.post("/v1/tasks", dependencies=[Depends(require_api_key)])
 def create_distributed_task(request: DistributedTaskRequest):
     try:
-        return registry.enqueue_task(request.task_type, request.payload)
+        return _registry_call(
+            registry.enqueue_task,
+            request.task_type,
+            request.payload,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-@app.post("/v1/nodes/{node_id}/claim", dependencies=[Depends(require_api_key)])
-def claim_distributed_task(node_id: str):
-    node = registry.heartbeat(node_id, {})
-    if node is None:
-        raise HTTPException(status_code=404, detail="Node is not registered.")
-    return {"task": registry.claim_task(node_id)}
 
-@app.post("/v1/nodes/{node_id}/tasks/{task_id}/result", dependencies=[Depends(require_api_key)])
-def submit_distributed_result(node_id: str, task_id: str, request: DistributedTaskResultRequest):
-    task = registry.finish_task(task_id, node_id, request.result)
+@app.post("/v1/nodes/{node_id}/tasks/{task_id}/lease")
+def renew_distributed_task_lease(
+    node_id: str,
+    task_id: str,
+    request: TaskLeaseRenewRequest,
+    authenticated_node: str = Depends(require_node_auth),
+):
+    task = _registry_call(
+        registry.renew_task_lease,
+        task_id,
+        authenticated_node,
+        request.lease_id,
+    )
+
     if task is None:
-        raise HTTPException(status_code=404, detail="Task not found or not owned by this node.")
+        raise HTTPException(
+            status_code=404,
+            detail="Task not found, lease expired, or not owned by this node.",
+        )
+
     return {"ok": True, "task": task}
+
+
+@app.post("/v1/nodes/{node_id}/tasks/{task_id}/result")
+def submit_distributed_result(
+    node_id: str,
+    task_id: str,
+    request: DistributedTaskResultRequest,
+    authenticated_node: str = Depends(require_node_auth),
+):
+    task = _registry_call(
+        registry.finish_task,
+        task_id,
+        authenticated_node,
+        request.lease_id,
+        request.result,
+    )
+
+    if task is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Task not found or not owned by this node.",
+        )
+
+    return {"ok": True, "task": task}
+
 
 @app.get("/v1/tasks/{task_id}", dependencies=[Depends(require_api_key)])
 def read_distributed_task(task_id: str):
-    task = registry.get_task(task_id)
+    task = _registry_call(registry.get_task, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found.")
     return task
