@@ -100,6 +100,16 @@ class SindenBetaForCausalLM(nn.Module):
         )
 
     def forward(self, input_ids, labels=None):
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape (batch, sequence).")
+
+        if input_ids.shape[1] > self.config.max_sequence_length:
+            raise ValueError(
+                f"Sequence length {input_ids.shape[1]} exceeds "
+                f"configured context limit "
+                f"{self.config.max_sequence_length}."
+            )
+
         x = self.embed_tokens(input_ids)
         for layer in self.layers:
             x = layer(x)
