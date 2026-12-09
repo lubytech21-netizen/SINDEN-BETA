@@ -27,7 +27,9 @@ dependencies = [
 dev = ["pytest>=8.0", "ruff>=0.5"]
 
 [tool.setuptools.packages.find]
-include = ["sinden_beta*"]
+where = [".", "src"]
+include = ["sinden_beta*", "sinden*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
