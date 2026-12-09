@@ -13,35 +13,74 @@ _client: MongoClient | None = None
 _db = None
 
 def connect_mongodb():
-    """Connect lazily to MongoDB Atlas or a self-hosted MongoDB instance."""
+    """Connect lazily and replace the active client only after validation."""
     global _client, _db
+
     uri = os.getenv("MONGODB_URI", "").strip()
     if not uri:
         return False
 
     database_name = os.getenv("MONGODB_DATABASE", "sinden_beta").strip()
-    _client = MongoClient(
-        uri,
-        serverSelectionTimeoutMS=5000,
-        connectTimeoutMS=5000,
-        appname="SINDEN-BETA"
-    )
-    _client.admin.command("ping")
-    _db = _client[database_name]
+    if not database_name:
+        raise ValueError("MONGODB_DATABASE cannot be empty.")
 
-    _db.memories.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
-    _db.conversations.create_index([
-        ("session_id", ASCENDING),
-        ("user_id", ASCENDING),
-        ("created_at", ASCENDING),
-    ])
-    _db.conversations.create_index([
-        ("session_id", ASCENDING),
-        ("user_id", ASCENDING),
-        ("created_at", DESCENDING),
-        ("_id", DESCENDING),
-    ])
-    _db.agent_states.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
+    candidate = None
+
+    try:
+        candidate = MongoClient(
+            uri,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            appname="SINDEN-BETA",
+        )
+
+        candidate.admin.command("ping")
+        candidate_db = candidate[database_name]
+
+        candidate_db.memories.create_index([
+            ("user_id", ASCENDING),
+            ("created_at", DESCENDING),
+        ])
+        candidate_db.conversations.create_index([
+            ("session_id", ASCENDING),
+            ("user_id", ASCENDING),
+            ("created_at", ASCENDING),
+        ])
+        candidate_db.conversations.create_index([
+            ("session_id", ASCENDING),
+            ("user_id", ASCENDING),
+            ("created_at", DESCENDING),
+            ("_id", DESCENDING),
+        ])
+        candidate_db.agent_states.create_index([
+            ("user_id", ASCENDING),
+            ("updated_at", DESCENDING),
+        ])
+
+    except Exception:
+        if candidate is not None:
+            try:
+                candidate.close()
+            except Exception:
+                pass
+        raise
+
+    old_client = _client
+
+    # Commit the new connection only after ping and all indexes succeed.
+    _client = candidate
+    _db = candidate_db
+
+    # Failure to close the old client must not invalidate the new connection.
+    if old_client is not None and old_client is not candidate:
+        try:
+            old_client.close()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                "Failed to close replaced MongoDB client."
+            )
+
     return True
 
 def mongodb_status() -> dict[str, Any]:
@@ -292,7 +331,12 @@ def get_agent_state(user_id: str):
     }
 
 def close_mongodb():
+    """Clear active references before closing the underlying client."""
     global _client, _db
-    if _client is not None:
-        _client.close()
-    _client, _db = None, None
+
+    client = _client
+    _client = None
+    _db = None
+
+    if client is not None:
+        client.close()
