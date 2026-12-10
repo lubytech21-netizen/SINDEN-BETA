@@ -1,10 +1,15 @@
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
+import hashlib
 import os
 from pathlib import Path
+import secrets
+import threading
+import time
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi import FastAPI, HTTPException, Header, Depends, Request
 from pydantic import BaseModel, Field
 
 from .config import SindenConfig, estimate_parameter_count
@@ -13,11 +18,13 @@ from .agent.context_factory import create_context_engine
 from .agent.memory_context import MemoryContextBuilder
 from . import store, firebase_store
 from .distributed import registry, scheduler
-from src.sinden.agent.orchestration.journal import ExecutionJournal, default_journal_path
+from sinden.agent.orchestration.journal import ExecutionJournal, default_journal_path
+from sinden.agent.orchestration.reconciler import ExecutionReconciler
+from sinden.runtime.bootstrap import build_model_runtime
 
 load_dotenv()
 
-journal = ExecutionJournal(default_journal_path())
+execution_reconciler = ExecutionReconciler({})
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "configs" / "sinden_beta_546b.json"
@@ -25,34 +32,135 @@ config = SindenConfig.from_file(CONFIG_PATH)
 planner = SindenPlanner()
 context_engine = create_context_engine(CONFIG_PATH.parent / "context.yaml")
 memory_context_builder = MemoryContextBuilder(store, context_engine)
+
+
+class InferenceRateLimiter:
+    """Thread-safe, per-process inference limiter."""
+
+    def __init__(self, *, limit: int = 10, window_seconds: float = 60.0):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._requests: dict[str, deque[float]] = {}
+        self._in_flight: dict[str, int] = {}
+
+    def acquire(self, user_id: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            timestamps = self._requests.setdefault(user_id, deque())
+            while timestamps and now - timestamps[0] >= self.window_seconds:
+                timestamps.popleft()
+            if len(timestamps) >= self.limit:
+                return False
+            if self._in_flight.get(user_id, 0) >= 1:
+                return False
+            timestamps.append(now)
+            self._in_flight[user_id] = self._in_flight.get(user_id, 0) + 1
+            return True
+
+    def release(self, user_id: str) -> None:
+        with self._lock:
+            active = self._in_flight.get(user_id, 0)
+            if active <= 1:
+                self._in_flight.pop(user_id, None)
+            else:
+                self._in_flight[user_id] = active - 1
+
+
+inference_limiter = InferenceRateLimiter(limit=10, window_seconds=60.0)
+
+
+def derive_internal_session_id(uid: str, public_session_id: str) -> str:
+    """Create an opaque, server-derived session namespace."""
+    material = f"{uid}\0{public_session_id}".encode("utf-8")
+    digest = hashlib.sha256(material).hexdigest()
+    return f"owner-session:{digest}"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     recovery_stop = None
     recovery_tasks: list[asyncio.Task] = []
+    journal_stop = None
+    journal_tasks: list[asyncio.Task] = []
+    app.state.model_runtime = None
+    journal = ExecutionJournal(default_journal_path())
+    app.state.journal = journal
+
     try:
+        # Local SQLite reconciliation is independent of MongoDB availability.
+        journal_stop, journal_tasks = (
+            scheduler.start_journal_reconciliation_scheduler(
+                journal=journal,
+                reconcile=execution_reconciler,
+            )
+        )
+
+        mongodb_connected = False
         try:
             mongodb_connected = store.connect_mongodb()
-            if mongodb_connected:
-                recovery_stop, recovery_tasks = scheduler.start_recovery_scheduler(
-                    journal=journal, reconcile=reconcile_outcome_unknown)
-                print("[SINDEN-BETA] Recovery + journal reconcile started.")
-            else:
-                print("[SINDEN-BETA] Recovery disabled: MongoDB not connected.")
         except Exception as exc:
             print(f"[SINDEN-BETA] MongoDB unavailable: {exc}")
+
+        if mongodb_connected:
+            recovery_stop, recovery_tasks = (
+                scheduler.start_recovery_scheduler()
+            )
+            print("[SINDEN-BETA] Distributed recovery started.")
+        else:
+            print(
+                "[SINDEN-BETA] Distributed recovery disabled: "
+                "MongoDB not connected."
+            )
+
         if not firebase_store.initialize_firebase():
             print("[SINDEN-BETA] Firebase unavailable.")
+
+        try:
+            app.state.model_runtime = build_model_runtime(
+                ROOT / "configs" / "model_selection.json"
+            )
+            print("[SINDEN-BETA] Inference runtime initialized.")
+        except Exception as exc:
+            print(
+                "[SINDEN-BETA] Inference runtime unavailable: "
+                f"{type(exc).__name__}"
+            )
+
         yield
     finally:
+        if recovery_stop is not None:
+            recovery_stop.set()
+        if journal_stop is not None:
+            journal_stop.set()
+
         try:
-            if recovery_stop is not None:
-                recovery_stop.set()
-                if recovery_tasks:
-                    await asyncio.gather(*recovery_tasks, return_exceptions=True)
-                print("[SINDEN-BETA] Recovery stopped.")
+            all_tasks = recovery_tasks + journal_tasks
+            if all_tasks:
+                results = await asyncio.gather(
+                    *all_tasks, return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+            print("[SINDEN-BETA] Background schedulers stopped.")
         finally:
-            store.close_mongodb()
-            journal.close()
+            try:
+                runtime = getattr(app.state, "model_runtime", None)
+                if runtime is not None:
+                    try:
+                        runtime.close()
+                    finally:
+                        app.state.model_runtime = None
+            finally:
+                try:
+                    store.close_mongodb()
+                finally:
+                    try:
+                        journal.close()
+                    finally:
+                        if getattr(app.state, "journal", None) is journal:
+                            delattr(app.state, "journal")
 
 
 app = FastAPI(
@@ -60,62 +168,6 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
-
-def reconcile_outcome_unknown(record) -> str | None:
-    return None
-
-
-def _record_to_dict(record) -> dict:
-    st = record.state
-    return {"trace_id": record.identity.trace_id,
-            "iteration": record.identity.iteration,
-            "call_index": record.identity.call_index,
-            "state": getattr(st, "value", st),
-            "result": record.result,
-            "note": getattr(record, "note", None),
-            "created_at": record.created_at,
-            "updated_at": record.updated_at}
-
-
-@app.get("/v1/journal/pending", dependencies=[Depends(require_api_key)])
-def journal_pending(trace_id: str | None = None):
-    recs = journal.list_non_terminal(trace_id=trace_id)
-    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
-
-
-@app.get("/v1/journal/outcome-unknown", dependencies=[Depends(require_api_key)])
-def journal_outcome_unknown(trace_id: str | None = None):
-    recs = journal.pending_outcome_unknown(trace_id=trace_id)
-    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
-
-
-
-
-class PlanRequest(BaseModel):
-    goal: str = Field(min_length=1, max_length=4000)
-
-class MemoryRequest(BaseModel):
-    content: str = Field(min_length=1, max_length=12000)
-    kind: str = Field(default="note", max_length=64)
-    metadata: dict = Field(default_factory=dict)
-
-
-class MemorySearchRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=1000)
-    limit: int = Field(default=20, ge=1, le=100)
-
-
-class MessageRequest(BaseModel):
-    session_id: str = Field(min_length=1, max_length=128)
-    role: str = Field(pattern="^user$")
-    content: str = Field(min_length=1, max_length=12000)
-
-
-class ContextPrepareRequest(BaseModel):
-    session_id: str = Field(min_length=1, max_length=128)
-    query: str = Field(min_length=1, max_length=1000)
-    memory_limit: int = Field(default=10, ge=1, le=100)
-    history_limit: int = Field(default=100, ge=1, le=500)
 
 def require_firebase_user(
     authorization: str | None = Header(default=None),
@@ -160,6 +212,26 @@ def require_firebase_user(
 
 
 
+def require_owner_inference_user(current_user: dict) -> dict:
+    """Restrict inference to the Firebase-authenticated owner UID."""
+    expected_uid = os.getenv("SINDEN_OWNER_ID", "").strip()
+    actual_uid = current_user.get("uid") if isinstance(current_user, dict) else None
+
+    if not expected_uid:
+        raise HTTPException(
+            status_code=503,
+            detail="Owner-only inference is not configured.",
+        )
+
+    if not isinstance(actual_uid, str) or not actual_uid:
+        raise HTTPException(status_code=401, detail="Authenticated UID is invalid.")
+
+    if not secrets.compare_digest(actual_uid, expected_uid):
+        raise HTTPException(status_code=403, detail="Inference is owner-only.")
+
+    return current_user
+
+
 def require_api_key(x_api_key: str | None = Header(default=None)):
     import secrets
 
@@ -178,6 +250,70 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
         )
 
     return True
+
+
+def _record_to_dict(record) -> dict:
+    st = record.state
+    return {"trace_id": record.identity.trace_id,
+            "iteration": record.identity.iteration,
+            "call_index": record.identity.call_index,
+            "state": getattr(st, "value", st),
+            "result": record.result,
+            "note": getattr(record, "note", None),
+            "created_at": record.created_at,
+            "updated_at": record.updated_at}
+
+
+@app.get("/v1/journal/pending", dependencies=[Depends(require_api_key)])
+def journal_pending(request: Request, trace_id: str | None = None):
+    journal = request.app.state.journal
+    recs = journal.list_non_terminal(trace_id=trace_id)
+    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
+
+
+@app.get("/v1/journal/outcome-unknown", dependencies=[Depends(require_api_key)])
+def journal_outcome_unknown(request: Request, trace_id: str | None = None):
+    journal = request.app.state.journal
+    recs = journal.pending_outcome_unknown(trace_id=trace_id)
+    return {"count": len(recs), "records": [_record_to_dict(r) for r in recs]}
+
+
+
+
+class PlanRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=4000)
+
+class MemoryRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=12000)
+    kind: str = Field(default="note", max_length=64)
+    metadata: dict = Field(default_factory=dict)
+
+
+class MemorySearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class MessageRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    role: str = Field(pattern="^user$")
+    content: str = Field(min_length=1, max_length=12000)
+
+
+class ContextPrepareRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    query: str = Field(min_length=1, max_length=1000)
+    memory_limit: int = Field(default=10, ge=1, le=100)
+    history_limit: int = Field(default=100, ge=1, le=500)
+
+
+class InferenceRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    session_id: str = Field(min_length=1, max_length=128)
+    prompt: str = Field(min_length=1, max_length=4000)
+    max_tokens: int = Field(default=512, ge=16, le=1024)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
 
 
 def _registry_call(operation, *args, **kwargs):
@@ -241,6 +377,79 @@ def agent_plan(request: PlanRequest, _: bool = Depends(require_api_key)):
         return planner.plan(request.goal)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+@app.post("/v1/inference")
+def inference(
+    request: InferenceRequest,
+    current_user: dict = Depends(require_firebase_user),
+):
+    owner = require_owner_inference_user(current_user)
+    uid = owner["uid"]
+
+    if not request.session_id.strip() or not request.prompt.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="session_id and prompt must contain non-whitespace text.",
+        )
+
+    runtime = getattr(app.state, "model_runtime", None)
+    if runtime is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Inference runtime is unavailable.",
+        )
+
+    if not inference_limiter.acquire(uid):
+        raise HTTPException(
+            status_code=429,
+            detail="Inference rate or concurrency limit exceeded.",
+            headers={"Retry-After": "60"},
+        )
+
+    internal_session_id = derive_internal_session_id(uid, request.session_id)
+    try:
+        try:
+            result = runtime.agent.run(
+                request.prompt.strip(),
+                session_id=internal_session_id,
+                scope="project",
+                system_prompt=(
+                    "You are SINDEN-BETA, a helpful AI assistant. "
+                    "Answer clearly and accurately. Do not claim to execute "
+                    "external actions or tools."
+                ),
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="The inference provider could not complete the request.",
+            ) from exc
+
+        if not result.succeeded or result.response is None:
+            raise HTTPException(
+                status_code=502,
+                detail="The inference task did not complete successfully.",
+            )
+
+        if result.response.tool_calls:
+            raise HTTPException(
+                status_code=502,
+                detail="Tool calls are disabled for this inference endpoint.",
+            )
+
+        return {
+            "session_id": request.session_id,
+            "text": result.response.text,
+            "provider": result.response.provider,
+            "model_id": result.response.model_id,
+            "token_usage": result.token_usage,
+            "status": "succeeded",
+        }
+    finally:
+        inference_limiter.release(uid)
+
 
 @app.post("/v1/memory")
 def create_memory(
@@ -485,12 +694,15 @@ class DistributedTaskResultRequest(BaseModel):
 
 @app.post("/v1/nodes/register", dependencies=[Depends(require_api_key)])
 def register_node(request: NodeRegisterRequest):
-    return _registry_call(
-        registry.provision_node,
-        request.node_id,
-        request.base_url,
-        request.capabilities,
-    )
+    try:
+        return _registry_call(
+            registry.provision_node,
+            request.node_id,
+            request.base_url,
+            request.capabilities,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/v1/nodes/{node_id}/heartbeat")
@@ -499,11 +711,14 @@ def heartbeat_node(
     request: NodeHeartbeatRequest,
     authenticated_node: str = Depends(require_node_auth),
 ):
-    node = _registry_call(
-        registry.heartbeat,
-        authenticated_node,
-        request.metrics,
-    )
+    try:
+        node = _registry_call(
+            registry.heartbeat,
+            authenticated_node,
+            request.metrics,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if node is None:
         raise HTTPException(status_code=404, detail="Node is not registered.")
@@ -576,13 +791,16 @@ def submit_distributed_result(
     request: DistributedTaskResultRequest,
     authenticated_node: str = Depends(require_node_auth),
 ):
-    task = _registry_call(
-        registry.finish_task,
-        task_id,
-        authenticated_node,
-        request.lease_id,
-        request.result,
-    )
+    try:
+        task = _registry_call(
+            registry.finish_task,
+            task_id,
+            authenticated_node,
+            request.lease_id,
+            request.result,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if task is None:
         raise HTTPException(

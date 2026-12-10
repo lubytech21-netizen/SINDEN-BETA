@@ -1,0 +1,62 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "SINDEN: Compile Check",
+      "type": "process",
+      "command": "python",
+      "args": ["-m", "compileall", "-q", "sinden_beta", "scripts", "tests"],
+      "options": {
+        "cwd": "${workspaceFolder}/SINDEN-BETA/SINDEN-BETA"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "SINDEN: Run Tests",
+      "type": "process",
+      "command": "python",
+      "args": ["-m", "pytest", "-q"],
+      "options": {
+        "cwd": "${workspaceFolder}/SINDEN-BETA/SINDEN-BETA"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "SINDEN: Extract Wikipedia v7",
+      "type": "process",
+      "command": "python",
+      "args": ["scripts/prepare_wikipedia_v5.py"],
+      "options": {
+        "cwd": "${workspaceFolder}/SINDEN-BETA/SINDEN-BETA"
+      },
+      "problemMatcher": [],
+      "runOptions": {
+        "instanceLimit": 1
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "SINDEN: AUTOPILOT (Validate + Extract v7)",
+      "type": "process",
+      "command": "bash",
+      "args": [
+        "-lc",
+        "set -e; python -m compileall -q sinden_beta scripts tests && python -m pytest -q && python scripts/prepare_wikipedia_v5.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/SINDEN-BETA/SINDEN-BETA"
+      },
+      "problemMatcher": [],
+      "runOptions": {
+        "instanceLimit": 1
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    }
+  ]
+}

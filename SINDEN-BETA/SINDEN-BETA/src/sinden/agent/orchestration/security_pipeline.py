@@ -65,6 +65,27 @@ class DispatcherSecurityPipeline:
                 reason_code="tool_execution_denied",
             )
 
+        if record.state is ExecutionState.FAILED:
+            return ToolOutcome(
+                **common,
+                status=ToolOutcomeStatus.FAILED,
+                output=record.result,
+                error=record.note or "Execution failed.",
+                reason_code="execution_failed",
+            )
+
+        if record.state is ExecutionState.REJECTED_AFTER_EFFECT:
+            return ToolOutcome(
+                **common,
+                status=ToolOutcomeStatus.FAILED,
+                output=record.result,
+                error=(
+                    record.note
+                    or "Execution was rejected after an effect."
+                ),
+                reason_code="execution_rejected_after_effect",
+            )
+
         return ToolOutcome(
             **common,
             status=ToolOutcomeStatus.OUTCOME_UNKNOWN,

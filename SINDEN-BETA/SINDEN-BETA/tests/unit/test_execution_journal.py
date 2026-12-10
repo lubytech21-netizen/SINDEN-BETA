@@ -556,6 +556,35 @@ def test_acquire_reconciliation_lease_rejects_inconsistent_lease_metadata(
     assert record.fence_token == before.fence_token == fence_token
 
 
+
+def test_reconciling_without_lease_metadata_fails_closed(journal):
+    identity = make_identity()
+    _prepare_unknown_execution(journal, identity)
+    original, _, original_fence = _acquire_reconciliation(journal, identity)
+
+    with journal._lock:
+        journal._connection.execute(
+            """
+            UPDATE execution_journal
+            SET lease_owner = NULL,
+                lease_expires_at = NULL,
+                lease_kind = NULL
+            WHERE trace_id = ? AND iteration = ? AND call_index = ?
+            """,
+            (identity.trace_id, identity.iteration, identity.call_index),
+        )
+
+    record, acquired = journal.acquire_reconciliation_lease(
+        identity, "replacement-reconciler", ttl_seconds=30
+    )
+
+    assert acquired is False
+    assert record.state is ExecutionState.RECONCILING
+    assert record.lease_owner is None
+    assert record.lease_expires_at is None
+    assert record.lease_kind is None
+    assert record.fence_token == original_fence
+
 def test_reconciliation_lease_takeover_fences_previous_owner(journal):
     identity = make_identity()
     _prepare_unknown_execution(journal, identity)

@@ -768,7 +768,10 @@ class ExecutionJournal:
                     and current.lease_expires_at is None
                     and current.lease_kind is None
                 )
-                lease_available = lease_fields_clear
+                lease_available = (
+                    current.state is ExecutionState.OUTCOME_UNKNOWN
+                    and lease_fields_clear
+                )
 
                 valid_existing_lease = (
                     isinstance(current.lease_owner, str)
@@ -778,7 +781,10 @@ class ExecutionJournal:
                     and current.lease_kind == "reconciliation"
                 )
 
-                if valid_existing_lease:
+                if (
+                    current.state is ExecutionState.RECONCILING
+                    and valid_existing_lease
+                ):
                     try:
                         expiry = datetime.fromisoformat(
                             current.lease_expires_at

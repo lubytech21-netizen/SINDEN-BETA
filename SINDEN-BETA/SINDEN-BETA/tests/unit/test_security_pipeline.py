@@ -252,6 +252,44 @@ def journal_identity(context, call, iteration=0, call_index=0):
     )
 
 
+@pytest.mark.parametrize(
+    ("state", "reason_code"),
+    [
+        (ExecutionState.FAILED, "execution_failed"),
+        (
+            ExecutionState.REJECTED_AFTER_EFFECT,
+            "execution_rejected_after_effect",
+        ),
+    ],
+)
+def test_journal_pipeline_maps_terminal_failure_states(
+    tmp_path,
+    state,
+    reason_code,
+):
+    pipeline, context, call, offered, journal = make_journal_pipeline(
+        tmp_path
+    )
+
+    from types import SimpleNamespace
+
+    record = SimpleNamespace(
+        state=state,
+        result=None,
+        note="Resolved by trusted reconciliation.",
+    )
+
+    try:
+        result = pipeline._outcome_from_record(call, 0, record)
+
+        assert result.status is ToolOutcomeStatus.FAILED
+        assert result.error == "Resolved by trusted reconciliation."
+        assert result.reason_code == reason_code
+        assert result.output is None
+    finally:
+        journal.close()
+
+
 def test_journal_pipeline_persists_successful_execution(tmp_path):
     pipeline, context, call, offered, journal = make_journal_pipeline(
         tmp_path
