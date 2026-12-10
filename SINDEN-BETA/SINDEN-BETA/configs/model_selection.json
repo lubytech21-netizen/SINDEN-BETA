@@ -1,5 +1,5 @@
 {
   "selection_mode": "manual",
-  "provider": "openai",
-  "model_id": "gpt-4.1"
+  "provider": "groq",
+  "model_id": "openai/gpt-oss-120b"
 }

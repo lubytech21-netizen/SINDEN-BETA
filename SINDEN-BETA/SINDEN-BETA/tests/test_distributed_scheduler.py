@@ -753,3 +753,87 @@ def test_api_lifespan_clears_runtime_reference_when_close_fails(monkeypatch):
             journals[0]._connection.execute("SELECT 1")
 
     asyncio.run(run_test())
+
+def test_journal_scheduler_recovers_expired_execution_without_resolver(tmp_path):
+    async def run_test():
+        journal = ExecutionJournal(
+            str(tmp_path / "expired-execution.sqlite3")
+        )
+        stop_event = asyncio.Event()
+
+        call = ToolCall(
+            id="expired-call",
+            name="workspace_write",
+            arguments={"path": "expired.txt", "content": "hello"},
+        )
+        identity = ExecutionIdentity.from_tool_call(
+            trace_id="expired-trace",
+            iteration=0,
+            call_index=0,
+            call=call,
+        )
+
+        try:
+            journal.claim(identity)
+            _journal_transition(
+                journal, identity, ExecutionState.AUTHORIZED_INTENT
+            )
+            _journal_transition(
+                journal, identity, ExecutionState.DISPATCHED
+            )
+            _journal_transition(
+                journal, identity, ExecutionState.EXECUTING
+            )
+
+            with journal._lock:
+                journal._connection.execute(
+                    """
+                    UPDATE execution_journal
+                    SET lease_expires_at = ?
+                    WHERE trace_id = ? AND iteration = ? AND call_index = ?
+                    """,
+                    (
+                        "2000-01-01T00:00:00+00:00",
+                        identity.trace_id,
+                        identity.iteration,
+                        identity.call_index,
+                    ),
+                )
+
+            async def stop_after_recovery():
+                for _ in range(100):
+                    record = await asyncio.to_thread(journal.get, identity)
+                    if record.state is ExecutionState.OUTCOME_UNKNOWN:
+                        stop_event.set()
+                        return
+                    await asyncio.sleep(0.02)
+                raise AssertionError("Expired execution lease was not recovered.")
+
+            monitor = asyncio.create_task(stop_after_recovery())
+            try:
+                await asyncio.wait_for(
+                    journal_reconcile_loop(
+                        journal=journal,
+                        interval_seconds=60,
+                        stop_event=stop_event,
+                        reconcile=None,
+                    ),
+                    timeout=3,
+                )
+                await asyncio.wait_for(monitor, timeout=3)
+            finally:
+                stop_event.set()
+                if not monitor.done():
+                    monitor.cancel()
+                    await asyncio.gather(monitor, return_exceptions=True)
+
+            record = journal.get(identity)
+            assert record.state is ExecutionState.OUTCOME_UNKNOWN
+            assert record.side_effect_possible is True
+            assert record.lease_owner is None
+            assert record.lease_kind is None
+        finally:
+            stop_event.set()
+            journal.close()
+
+    asyncio.run(run_test())

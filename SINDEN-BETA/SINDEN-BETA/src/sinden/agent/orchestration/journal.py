@@ -438,6 +438,137 @@ class ExecutionJournal:
                 connection.rollback()
                 raise
 
+    def recover_expired_execution_leases(
+        self,
+        *,
+        limit: int = 100,
+    ) -> list[ExecutionJournalRecord]:
+        """Move expired dispatched executions to OUTCOME_UNKNOWN.
+
+        This method never replays the original operation. It fences the
+        expired worker and preserves uncertainty about possible side effects.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer.")
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        recovered = []
+
+        with self._lock:
+            connection = self._connection
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT *
+                    FROM execution_journal
+                    WHERE state IN (?, ?)
+                      AND lease_kind = 'execution'
+                    ORDER BY updated_at ASC
+                    """,
+                    (
+                        ExecutionState.DISPATCHED.value,
+                        ExecutionState.EXECUTING.value,
+                    ),
+                ).fetchall()
+
+                for row in rows:
+                    if len(recovered) >= limit:
+                        break
+
+                    owner = row["lease_owner"]
+                    expiry_value = row["lease_expires_at"]
+                    fence = row["fence_token"]
+
+                    if (
+                        not isinstance(owner, str)
+                        or not owner.strip()
+                        or not isinstance(expiry_value, str)
+                        or not expiry_value.strip()
+                        or isinstance(fence, bool)
+                        or not isinstance(fence, int)
+                        or fence < 0
+                    ):
+                        continue
+
+                    try:
+                        expiry = datetime.fromisoformat(expiry_value)
+                    except (TypeError, ValueError):
+                        continue
+
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    if expiry > now_dt:
+                        continue
+
+                    old_note = row["note"] or ""
+                    recovery_note = (
+                        "Execution lease expired; outcome marked unknown. "
+                        "Original operation was not replayed."
+                    )
+                    new_note = (
+                        f"{old_note}\n{recovery_note}"
+                        if old_note else recovery_note
+                    )
+
+                    cursor = connection.execute(
+                        """
+                        UPDATE execution_journal
+                        SET state = ?,
+                            side_effect_possible = 1,
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            lease_kind = NULL,
+                            fence_token = fence_token + 1,
+                            note = ?,
+                            updated_at = ?
+                        WHERE trace_id = ?
+                          AND iteration = ?
+                          AND call_index = ?
+                          AND state = ?
+                          AND lease_kind = 'execution'
+                          AND lease_owner = ?
+                          AND lease_expires_at = ?
+                          AND fence_token = ?
+                        """,
+                        (
+                            ExecutionState.OUTCOME_UNKNOWN.value,
+                            new_note,
+                            now,
+                            row["trace_id"],
+                            row["iteration"],
+                            row["call_index"],
+                            row["state"],
+                            owner,
+                            expiry_value,
+                            fence,
+                        ),
+                    )
+
+                    if cursor.rowcount != 1:
+                        continue
+
+                    updated = connection.execute(
+                        """
+                        SELECT *
+                        FROM execution_journal
+                        WHERE trace_id = ? AND iteration = ? AND call_index = ?
+                        """,
+                        (
+                            row["trace_id"],
+                            row["iteration"],
+                            row["call_index"],
+                        ),
+                    ).fetchone()
+                    recovered.append(self._from_row(updated))
+
+                connection.commit()
+                return recovered
+            except Exception:
+                connection.rollback()
+                raise
+
     def get(
         self, identity: ExecutionIdentity
     ) -> ExecutionJournalRecord | None:

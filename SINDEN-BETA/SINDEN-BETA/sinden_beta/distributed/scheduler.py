@@ -87,14 +87,16 @@ async def journal_reconcile_loop(
     _validate_positive_integer(interval_seconds, "interval_seconds")
     stop_event = stop_event or asyncio.Event()
 
-    if reconcile is None:
-        logger.warning(
-            "Journal reconciliation disabled: no reconciler configured."
-        )
-        return
-    if not isinstance(reconcile, ExecutionReconciler):
+    if reconcile is not None and not isinstance(
+        reconcile, ExecutionReconciler
+    ):
         raise TypeError(
             "reconcile must be a configured ExecutionReconciler instance."
+        )
+    if reconcile is None:
+        logger.warning(
+            "Evidence reconciliation unavailable; expired execution "
+            "leases will still be recovered."
         )
 
     # Unique per scheduler instance. The journal fence remains authoritative.
@@ -102,8 +104,19 @@ async def journal_reconcile_loop(
 
     while not stop_event.is_set():
         try:
-            pending = await asyncio.to_thread(
-                journal.pending_outcome_unknown
+            recovered = await asyncio.to_thread(
+                journal.recover_expired_execution_leases
+            )
+            if recovered:
+                logger.warning(
+                    "Recovered %d expired execution lease(s) as OUTCOME_UNKNOWN.",
+                    len(recovered),
+                )
+
+            pending = (
+                await asyncio.to_thread(journal.pending_outcome_unknown)
+                if reconcile is not None
+                else ()
             )
             resolved = 0
             acquired_count = 0

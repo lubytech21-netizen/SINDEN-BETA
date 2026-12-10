@@ -1427,3 +1427,101 @@ def test_execution_lease_is_atomic_across_connections(tmp_path):
     finally:
         first_journal.close()
         second_journal.close()
+
+def test_recover_expired_execution_lease_marks_outcome_unknown(journal):
+    identity = make_identity()
+    journal.claim(identity)
+
+    _journal_transition(journal, identity, ExecutionState.AUTHORIZED_INTENT)
+    dispatched = _journal_transition(
+        journal, identity, ExecutionState.DISPATCHED
+    )
+    executing = _journal_transition(
+        journal, identity, ExecutionState.EXECUTING
+    )
+
+    with journal._lock:
+        journal._connection.execute(
+            """
+            UPDATE execution_journal
+            SET lease_expires_at = ?
+            WHERE trace_id = ? AND iteration = ? AND call_index = ?
+            """,
+            (
+                "2000-01-01T00:00:00+00:00",
+                identity.trace_id,
+                identity.iteration,
+                identity.call_index,
+            ),
+        )
+
+    recovered = journal.recover_expired_execution_leases()
+
+    assert len(recovered) == 1
+    record = journal.get(identity)
+    assert record.state is ExecutionState.OUTCOME_UNKNOWN
+    assert record.side_effect_possible is True
+    assert record.lease_owner is None
+    assert record.lease_expires_at is None
+    assert record.lease_kind is None
+    assert record.fence_token == executing.fence_token + 1
+    assert "was not replayed" in record.note
+    assert journal.recover_expired_execution_leases() == []
+
+
+def test_recovered_execution_rejects_stale_worker_transition(journal):
+    identity = make_identity()
+    journal.claim(identity)
+
+    _journal_transition(
+        journal, identity, ExecutionState.AUTHORIZED_INTENT
+    )
+    dispatched = _journal_transition(
+        journal, identity, ExecutionState.DISPATCHED
+    )
+    executing = _journal_transition(
+        journal, identity, ExecutionState.EXECUTING
+    )
+
+    old_owner = executing.lease_owner
+    old_fence = executing.fence_token
+    assert old_owner is not None
+
+    with journal._lock:
+        journal._connection.execute(
+            """
+            UPDATE execution_journal
+            SET lease_expires_at = ?
+            WHERE trace_id = ? AND iteration = ? AND call_index = ?
+            """,
+            (
+                "2000-01-01T00:00:00+00:00",
+                identity.trace_id,
+                identity.iteration,
+                identity.call_index,
+            ),
+        )
+
+    recovered = journal.recover_expired_execution_leases()
+    assert len(recovered) == 1
+
+    current = journal.get(identity)
+    assert current.state is ExecutionState.OUTCOME_UNKNOWN
+    assert current.side_effect_possible is True
+    assert current.lease_owner is None
+    assert current.lease_kind is None
+    assert current.fence_token == old_fence + 1
+
+    with pytest.raises(InvalidExecutionTransition):
+        journal.transition(
+            identity,
+            ExecutionState.COMPLETED,
+            owner=old_owner,
+            fence_token=old_fence,
+            result={"status": "stale-worker-result"},
+        )
+
+    unchanged = journal.get(identity)
+    assert unchanged.state is ExecutionState.OUTCOME_UNKNOWN
+    assert unchanged.result is None
+    assert unchanged.fence_token == old_fence + 1

@@ -25,6 +25,7 @@ class OpenAIResponsesAdapter:
         *,
         api_key: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
+        base_url: str | None = None,
         endpoint: str = DEFAULT_ENDPOINT,
         timeout: float = 30.0,
         client: httpx.Client | None = None,
@@ -50,6 +51,7 @@ class OpenAIResponsesAdapter:
 
         self._model_id = model_id.strip()
         self._api_key = api_key.strip() if api_key is not None else None
+        self._base_url = base_url
         self._api_key_env = api_key_env.strip()
         self._endpoint = endpoint
         self._client = client or httpx.Client(
