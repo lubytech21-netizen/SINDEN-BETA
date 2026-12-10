@@ -13,3 +13,18 @@ data/
 
 # Rust build artifacts
 /rust/sinden-core/target/
+
+# Python packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local runtime data
+.sinden-data/
+
+# Local backups
+*.bak
+.backup-*/
+
+# Local editor settings
+.vscode/

@@ -1,0 +1,41 @@
+{
+  "model_name": "SINDEN-BETA",
+  "model_version": "experiment-expansion_50m",
+  "model_family": "decoder_only_dense_transformer",
+  "architecture": "dense",
+  "target_parameters": 50340352,
+  "vocab_size": 32768,
+  "max_sequence_length": 4096,
+  "hidden_size": 512,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 8,
+  "intermediate_size": 2048,
+  "activation": "swiglu",
+  "normalization": "rmsnorm",
+  "norm_epsilon": 1e-05,
+  "rope_theta": 1000000.0,
+  "tie_word_embeddings": true,
+  "bias": false,
+  "dropout": 0.0,
+  "training": {
+    "strategy": "hybrid",
+    "phases": [
+      "foundation_initialization",
+      "continued_pretraining",
+      "supervised_finetuning",
+      "preference_and_safety_tuning"
+    ],
+    "precision": "bf16",
+    "optimizer": "AdamW",
+    "gradient_checkpointing": true,
+    "distributed_backend": "FSDP_or_tensor_parallel",
+    "checkpoint_format": "safetensors_sharded"
+  },
+  "agent": {
+    "mode": "autonomous_with_approval_gates",
+    "max_plan_steps": 8,
+    "allow_shell": false,
+    "require_approval_for_external_actions": true
+  }
+}

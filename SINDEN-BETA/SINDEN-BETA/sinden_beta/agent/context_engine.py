@@ -4,28 +4,18 @@ from typing import Any
 
 class ContextEngine(ABC):
     """
-    Base interface for pluggable SINDEN-BETA context engines.
+    Base interface for lossless SINDEN-BETA context engines.
 
-    Implementations may compress, summarize, or manage context
-    while preserving the original conversation history.
+    Context engines must preserve every supplied message
+    and maintain the original message order.
     """
 
     @abstractmethod
     def prepare_context(
         self,
         messages: list[dict[str, Any]],
-        context_limit: int,
-        reserved_tokens: int = 0,
     ) -> list[dict[str, Any]]:
-        """Prepare messages to fit the available context budget."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def get_context_usage(
-        self,
-        messages: list[dict[str, Any]],
-    ) -> int:
-        """Estimate or calculate token usage for messages."""
+        """Prepare context without token-based truncation."""
         raise NotImplementedError
 
     @abstractmethod

@@ -18,7 +18,7 @@ class FakeStore:
             },
         ][:limit]
 
-    def get_conversation_page(self, session_id, user_id, limit):
+    def get_conversation_page(self, session_id, user_id, limit, before_id=None):
         self.session = session_id
         self.history_owner = user_id
         return {
@@ -38,33 +38,22 @@ def builder():
     return MemoryContextBuilder(store, engine), store
 
 
-def test_build_context_includes_memories_and_history(builder):
+def test_build_context_preserves_all_messages_without_token_budget(builder):
     context, store = builder
 
     result = context.build(
         "user-a", "session-a", "SINDEN MongoDB",
-        "You are SINDEN.", 2000,
+        "You are SINDEN.",
     )
 
     assert result["memory_count"] == 2
     assert result["history_count"] == 2
-    assert result["prepared_count"] == 3
+    assert result["prepared_count"] == 4
     assert "persistent memory" in result["messages"][0]["content"]
-    assert result["messages"][-1]["content"] == "Ready."
+    assert result["messages"][-2]["content"] == "Ready."
+    assert result["messages"][-1]["content"] == "SINDEN MongoDB"
     assert store.owner == "user-a"
     assert store.history_owner == "user-a"
-
-
-def test_build_context_respects_budget(builder):
-    context, _ = builder
-
-    result = context.build(
-        "user-a", "session-a", "SINDEN",
-        "System.", 30,
-    )
-
-    assert result["context_usage"] <= 30
-    assert result["messages"][0]["role"] == "system"
 
 
 @pytest.mark.parametrize(
@@ -83,15 +72,21 @@ def test_build_context_rejects_empty_inputs(
 
     with pytest.raises(ValueError):
         context.build(
-            user_id, session_id, query, system_prompt, 1000
+            user_id, session_id, query, system_prompt
         )
 
 
-def test_build_context_rejects_too_small_budget(builder):
+def test_build_context_includes_current_user_query(builder):
     context, _ = builder
 
-    with pytest.raises(ValueError):
-        context.build(
-            "user-a", "session-a", "query",
-            "A very long system prompt.", 5,
-        )
+    result = context.build(
+        "user-a",
+        "session-a",
+        "What is the latest SINDEN status?",
+        "You are SINDEN.",
+    )
+
+    assert result["messages"][-1] == {
+        "role": "user",
+        "content": "What is the latest SINDEN status?",
+    }

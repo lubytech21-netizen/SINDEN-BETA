@@ -1,0 +1,5 @@
+{
+  "selection_mode": "manual",
+  "provider": "openai",
+  "model_id": "gpt-4.1"
+}

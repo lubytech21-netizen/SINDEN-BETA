@@ -13,6 +13,30 @@ def create_context_engine(
     registry = registry or ContextRegistry()
 
     engine_name = config.get("engine", "compressor")
-    engine = registry.create(engine_name)
 
-    return engine
+    try:
+        return registry.create(engine_name)
+    except Exception as primary_error:
+        fallback = config.get("fallback", {})
+
+        if not fallback.get("enabled", False):
+            raise RuntimeError(
+                f"Context engine '{engine_name}' failed and fallback is disabled: "
+                f"{primary_error}"
+            ) from primary_error
+
+        fallback_name = fallback.get("engine")
+
+        if not fallback_name or fallback_name == engine_name:
+            raise RuntimeError(
+                f"Context engine '{engine_name}' failed and no distinct fallback "
+                f"is available: {primary_error}"
+            ) from primary_error
+
+        try:
+            return registry.create(fallback_name)
+        except Exception as fallback_error:
+            raise RuntimeError(
+                f"Context engine '{engine_name}' failed: {primary_error}. "
+                f"Fallback engine '{fallback_name}' also failed: {fallback_error}"
+            ) from fallback_error

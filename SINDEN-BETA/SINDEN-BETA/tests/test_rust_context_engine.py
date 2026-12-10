@@ -32,35 +32,27 @@ def test_rust_engine_implements_context_interface(engine):
     assert isinstance(engine, ContextEngine)
 
 
-def test_rust_engine_usage_matches_core(engine, messages):
-    expected = sum(
-        sinden_core.estimate_message_cost(message)
-        for message in messages
-    )
-    assert engine.get_context_usage(messages) == expected
-
-
-def test_rust_engine_preserves_messages_within_budget(engine, messages):
-    result = engine.prepare_context(messages, 1000, 100)
+def test_rust_engine_preserves_all_messages(engine, messages):
+    result = engine.prepare_context(messages)
     assert result == messages
+    assert len(result) == len(messages)
 
 
-def test_rust_engine_preserves_system_and_recent_message(engine):
+def test_rust_engine_preserves_long_messages(engine):
     messages = [
         {"role": "system", "content": "System instructions."},
-        {"role": "user", "content": "Old message."},
-        {"role": "user", "content": "Latest message."},
+        {"role": "user", "content": "X" * 100000},
     ]
 
-    result = engine.prepare_context(messages, 30, 5)
+    result = engine.prepare_context(messages)
 
-    assert result[0] == messages[0]
-    assert result[-1] == messages[-1]
+    assert result == messages
+    assert len(result[1]["content"]) == 100000
 
 
-def test_rust_engine_rejects_invalid_budget(engine, messages):
-    with pytest.raises(ValueError):
-        engine.prepare_context(messages, 10, 10)
+def test_rust_engine_rejects_invalid_message(engine):
+    with pytest.raises((TypeError, ValueError)):
+        engine.prepare_context([{"role": "user"}, "invalid"])
 
 
 def test_rust_engine_reset(engine):

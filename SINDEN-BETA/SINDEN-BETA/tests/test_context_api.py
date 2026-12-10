@@ -14,7 +14,6 @@ def test_context_prepare_uses_authenticated_uid(monkeypatch):
                 "memory_count": 2,
                 "history_count": 3,
                 "prepared_count": 1,
-                "context_usage": 100,
                 "history_has_more": False,
                 "history_cursor": None,
             }
@@ -32,8 +31,6 @@ def test_context_prepare_uses_authenticated_uid(monkeypatch):
         json={
             "session_id": "session-1",
             "query": "test memory",
-            "context_limit": 4096,
-            "reserved_tokens": 512,
         },
     )
 
@@ -42,7 +39,8 @@ def test_context_prepare_uses_authenticated_uid(monkeypatch):
     assert captured["user_id"] == "user-A"
     assert captured["session_id"] == "session-1"
     assert captured["query"] == "test memory"
-    assert captured["context_limit"] == 4096
+    assert captured["memory_limit"] == 10
+    assert captured["history_limit"] == 100
 
 
 def test_context_prepare_rejects_missing_authentication():
